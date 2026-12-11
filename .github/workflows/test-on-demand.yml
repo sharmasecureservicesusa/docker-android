@@ -1,0 +1,38 @@
+name: Run Test on Demand
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build_and_test:
+    runs-on: ubuntu-26.04
+    steps:
+    - name: Checkout the repo
+      uses: actions/checkout@v7
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
+
+    - name: Set up extension
+      run: |
+        echo "${{ secrets.extension }}" > extension.sh
+        chmod 700 extension.sh
+      shell: bash
+
+    - name: Build base image
+      run: script -e -c "./app.sh build base test"
+
+    - name: Build sample image
+      run: script -e -c "./app.sh build emulator test 14.0"
+
+    - name: Build mcp image
+      run: script -e -c "./app.sh build mcp test"
+
+    - name: Run unit-test (app)
+      run: script -e -c "./app.sh test_app emulator test 14.0"
+
+    - name: Run unit-test (mcp)
+      run: script -e -c "./app.sh test_mcp emulator test 14.0 && sudo mv tmp-mcp/* ."
+
+    - name: Publish test result
+      run: bash <(curl -s https://codecov.io/bash)

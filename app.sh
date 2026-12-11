@@ -10,7 +10,7 @@ function is_str_in_list(){
     fi
 }
 
-tasks=("test" "build" "push")
+tasks=("test_app" "test_mcp" "build" "push")
 if [ -z "${1}" ]; then
     read -p "Task ($(echo "${tasks[@]}" | tr ' ' '|')) : " t
 else
@@ -18,7 +18,7 @@ else
 fi
 is_str_in_list ${t} ${tasks[@]}
 
-projects=("base" "emulator" "genymotion" "pro-emulator" "pro-emulator_headless")
+projects=("base" "emulator" "genymotion" "mcp")
 if [ -z "${2}" ]; then
     read -p "Project ($(echo "${projects[@]}" | tr ' ' '|')) : " p
 else
@@ -32,36 +32,25 @@ else
     r_v=${3}
 fi
 
-FOLDER_PATH=""
+DOCKERFILE_PATH=""
 IMAGE_NAME=""
 TAG_NAME=""
 
-if [[ "${p}" == "pro"* ]]; then
-    IFS='-' read -ra arr <<<"${p}"
-    FOLDER_PATH+="docker/${arr[0]}/${arr[1]}"
-    IMAGE_NAME+="budtmo2/docker-android-${arr[0]}"
-    TAG_NAME+="${arr[1]}"
-else
-    FOLDER_PATH+="docker/${p}"
-    IMAGE_NAME+="budtmo/docker-android"
-    TAG_NAME+="${p}"
-fi
+DOCKERFILE_PATH+="docker/${p}/Dockerfile"
+IMAGE_NAME+="budtmo/docker-android"
+TAG_NAME+="${p}"
 
 if [[ "${p}" == *"emulator"* ]]; then
-    supported_android_version=("9.0" "10.0" "11.0" "12.0" "13.0" "14.0")
+    supported_android_version=("11.0" "12.0" "13.0" "14.0")
     declare -A api_levels=(
-        ["9.0"]=28
-        ["10.0"]=29
         ["11.0"]=30
         ["12.0"]=32
         ["13.0"]=33
         ["14.0"]=34
     )
 
-    # To get the last index
-    keys=("${!api_levels[@]}")
-    sorted_keys=($(printf '%s\n' "${keys[@]}" | sort)) 
-    last_key=${keys[-2]} # because 9.0 will be last
+    # The latest supported version is used for the "latest" tag
+    last_key=${supported_android_version[-1]}
 
     if [ -z "${4}" ]; then
         read -p "Android Version ($(echo "${supported_android_version[@]}" \
@@ -71,6 +60,18 @@ if [[ "${p}" == *"emulator"* ]]; then
     fi
     is_str_in_list ${a_v} ${supported_android_version[@]}
     a_l=${api_levels[${a_v}]}
+
+    if [[ "${p}" == "emulator" ]]; then
+        declare -A img_types=(
+            ["googleapi"]=google_apis
+            ["playstore"]=google_apis_playstore
+        )
+        i_t=${5:-googleapi}
+        is_str_in_list ${i_t} ${!img_types[@]}
+        if [[ "${i_t}" != "googleapi" ]]; then
+            TAG_NAME+="_${i_t}"
+        fi
+    fi
     TAG_NAME+="_${a_v}"
 fi
 
@@ -81,41 +82,58 @@ echo "${IMAGE_NAME_SPECIFIC_RELEASE} or ${IMAGE_NAME_LATEST} "
 
 function build() {
     # autopep8 --recursive --exclude=.git,__pycache__,venv --max-line-length=120 --in-place .
-    cmd="docker build -t ${IMAGE_NAME_SPECIFIC_RELEASE} --build-arg DOCKER_ANDROID_VERSION=${r_v} "
+    cmd="docker build --no-cache -t ${IMAGE_NAME_SPECIFIC_RELEASE} --build-arg DOCKER_ANDROID_VERSION=${r_v} "
     if [ -n "${a_v}" ]; then
-        cmd+="--build-arg EMULATOR_ANDROID_VERSION=${a_v} --build-arg EMULATOR_API_LEVEL=${a_l} "
+        DOCKER_BUILDKIT=1
+        cmd="${cmd} --secret id=extension,src=extension.sh --build-arg EMULATOR_ANDROID_VERSION=${a_v} --build-arg EMULATOR_API_LEVEL=${a_l} "
     fi
 
-    cmd+="-f ${FOLDER_PATH} ."
+    if [ -n "${i_t}" ]; then
+        cmd="${cmd} --build-arg EMULATOR_IMG_TYPE=${img_types[${i_t}]} "
+    fi
+
+    if [[ "${p}" == *"genymotion"* ]]; then
+        DOCKER_BUILDKIT=1
+        cmd="${cmd} --secret id=extension,src=extension.sh "
+    fi
+
+    cmd+="-f ${DOCKERFILE_PATH} ."
     ${cmd}
     docker tag ${IMAGE_NAME_SPECIFIC_RELEASE} ${IMAGE_NAME_LATEST}
 
-    if [ -n "${a_v}" ] && [ "${a_v}" = "${last_key}" ]; then
+    if [ -n "${a_v}" ] && [ "${a_v}" = "${last_key}" ] && [ "${i_t:-googleapi}" = "googleapi" ]; then
         echo "${a_v} is the last version in the list, will use it as default image tag"
         docker tag ${IMAGE_NAME_SPECIFIC_RELEASE} ${IMAGE_NAME}:latest
     fi
 }
 
-function test() {
-    cli_path="/home/androidusr/docker-android/cli"
-    results_path="test-results"
-    tmp_folder="tmp"
+function test_app() {
+    tmp_folder="/app/tmp-app"
 
-    mkdir -p tmp
-    build
-    docker run -it --rm --name test --entrypoint /bin/bash \
-    -v $PWD/${tmp_folder}:${cli_path}/${tmp_folder} ${IMAGE_NAME_SPECIFIC_RELEASE} \
-    -c "cd ${cli_path} && sudo rm -rf ${tmp_folder}/* && \
-    nosetests -v && sudo mv .coverage ${tmp_folder} && \
-    sudo cp -r ${results_path}/* ${tmp_folder} && sudo chown -R 1300:1301 ${tmp_folder} &&
-    sudo chmod a+x -R ${tmp_folder}"
+    mkdir -p tmp-app
+    docker run -it --rm -v "$PWD":/app -w /app python:3.14.7-slim bash \
+    -c "cd cli && rm -rf ${tmp_folder}/* && \
+    pip install --upgrade pip && pip install -r requirements.txt && \
+    PYTHONPATH=src pytest -v && mv test-results/* ${tmp_folder}/ && chown -R 1300:1301 ${tmp_folder} && \
+    chmod a+x -R ${tmp_folder}"
+}
+
+function test_mcp() {
+    tmp_folder="/app/tmp-mcp"
+
+    mkdir -p tmp-mcp
+    docker run -it --rm -v "$PWD":/app -w /app python:3.14.7-slim bash \
+    -c "cd mcp && rm -rf ${tmp_folder}/* && \
+    pip install --upgrade pip && pip install -r requirements.txt && \
+    PYTHONPATH=src pytest -v && mv test-results/* ${tmp_folder}/ && chown -R 1300:1301 ${tmp_folder} && \
+    chmod a+x -R ${tmp_folder}"
 }
 
 function push() {
     build
     docker push ${IMAGE_NAME_SPECIFIC_RELEASE}
     docker push ${IMAGE_NAME_LATEST}
-    if [ -n "${a_v}" ] && [ "${a_v}" = "${last_key}" ]; then
+    if [ -n "${a_v}" ] && [ "${a_v}" = "${last_key}" ] && [ "${i_t:-googleapi}" = "googleapi" ]; then
         docker push ${IMAGE_NAME}:latest
     fi
 }

@@ -5,7 +5,7 @@ Vnc-server inside container is run on port 5900
 
 1. Run docker-android:
     ```
-    docker run -d -p 5900:5900 -e EMULATOR_DEVICE="Samsung Galaxy S10" --device /dev/kvm --name android-container budtmo/docker-android:emulator_11.0
+    docker run -d -p 5900:5900 -e EMULATOR_DEVICE="Samsung Galaxy S10" --device /dev/kvm --name android-container budtmo/docker-android:emulator_14.0
     ```
 
 2. Connect docker-container using vnc-client
@@ -54,8 +54,22 @@ Possible environment variable to configure the Emulator:
 |EMULATOR_NAME|give emulator name (default name is a combination between Device name and Android version)|docker run ... -e EMULATOR_NAME=my_emu ...|
 |EMULATOR_DATA_PARTITION|set data partition on emulator (default value 550m)|docker run ... -e EMULATOR_DATA_PARTITION=900m ...|
 |EMULATOR_NO_SKIN|deploying emulator without skin|docker run ... -e EMULATOR_NO_SKIN=true ...|
+|EMULATOR_GPU|graphics acceleration mode passed to `-gpu` (default `software`). See [graphics acceleration](https://developer.android.com/studio/run/emulator-acceleration#command-gpu). For NVIDIA, `host` also requires `--gpus all -e NVIDIA_DRIVER_CAPABILITIES=all`. For AMD/Intel, `host` requires `--device /dev/dri/renderD128 --group-add <gid of the render node>`|docker run ... --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all -e EMULATOR_GPU=host ...|
 
 The user can also pass needed arguments to android emulator through environment variable ***EMULATOR_ADDITIONAL_ARGS***. Please check [this page](https://developer.android.com/studio/run/emulator-commandline) for possible arguments that can be passed.
 
+EMULATOR - OVERRIDE CONFIG FILE
+-------------------------------
+
+To utilize this feature, ensure the following setup:
+
+- Set the config file path into environment variable EMULATOR_CONFIG_PATH, eg. `/tmp/emulator-override-config.ini` (the file name doesn't matter)
+- Mount the file as Docker volume (parameter `-v` for Docker run command) to the path as you set into ENV
+
+Example:
+
+```shell
+docker run -d -p 6080:6080 -e /tmp/emulator-override-config.ini -v /path/on/your/machine/emulator-override-config.ini:/tmp/emulator-override-config.ini -e EMULATOR_DEVICE="Samsung Galaxy S10" -e WEB_VNC=true --device /dev/kvm --name android-container budtmo/docker-android:emulator_14.0
+```
 
 [<- BACK TO README](../README.md)

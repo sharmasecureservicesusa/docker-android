@@ -1,13 +1,14 @@
 import logging
 import os
+import shlex
 import subprocess
 import time
 
 from enum import Enum
 
-from src.device import Device, DeviceType
-from src.helper import convert_str_to_bool, get_env_value_or_raise, symlink_force
-from src.constants import ENV, UTF8
+from device import Device, DeviceType
+from helper import convert_str_to_bool, get_env_value_or_raise, symlink_force
+from constants import ENV, UTF8
 
 
 class Emulator(Device):
@@ -22,7 +23,10 @@ class Emulator(Device):
         "Samsung Galaxy S7 Edge",
         "Samsung Galaxy S8",
         "Samsung Galaxy S9",
-        "Samsung Galaxy S10"
+        "Samsung Galaxy S10",
+        "Pixel C",
+        "Pixel 8",
+        "Pixel 9"
     )
 
     API_LEVEL = {
@@ -41,6 +45,7 @@ class Emulator(Device):
         RUN_STATE = "in running state"
         WELCOME_SCREEN = "in welcome screen"
         POP_UP_WINDOW = "pop up window"
+        ANIMATIONS_DISABLED = "in no-animation mode"
 
     def __init__(self, name: str, device: str, android_version: str, data_partition: str,
                  additional_args: str, img_type: str, sys_img: str) -> None:
@@ -64,6 +69,7 @@ class Emulator(Device):
         self.sys_img = sys_img
         workdir = get_env_value_or_raise(ENV.WORK_PATH)
         self.path_device_profile_target = os.path.join(workdir, ".android", "devices.xml")
+        self.path_adb_key = os.path.join(workdir, ".android", "adbkey")
         self.path_emulator = os.path.join(workdir, "emulator")
         self.path_emulator_config = os.path.join(workdir, "emulator", "config.ini")
         self.path_emulator_profiles = os.path.join(workdir, "docker-android", "mixins",
@@ -72,6 +78,7 @@ class Emulator(Device):
                                                 "configs", "devices", "skins")
         self.file_name = self.device.replace(" ", "_").lower()
         self.no_skin = convert_str_to_bool(os.getenv(ENV.EMULATOR_NO_SKIN))
+        self.gpu = (os.getenv(ENV.EMULATOR_GPU) or "software").lower()
         self.interval_after_booting = 15
         Emulator.adb_name_id += 2
         self.form_data.update({
@@ -107,6 +114,30 @@ class Emulator(Device):
             symlink_force(path_device_profile_source, self.path_device_profile_target)
             self.logger.info("Samsung device profile is linked")
 
+    def _use_override_config(self) -> None:
+        override_confg_path = os.getenv(ENV.EMULATOR_CONFIG_PATH)
+
+        if override_confg_path is None:
+            self.logger.info(f"The environment variable 'EMULATOR_CONFIG_PATH' is not set")
+            return
+
+        self.logger.info(f"Environment variable 'EMULATOR_CONFIG_PATH' found: {override_confg_path}")
+
+        if not os.path.isfile(override_confg_path):
+            self.logger.warning(f"Source file '{override_confg_path}' does not exist.")
+            return
+
+        if not os.access(override_confg_path, os.R_OK):
+            self.logger.warning(f"Source file '{override_confg_path}' is not readable.")
+            return
+
+        try:
+            with open(override_confg_path, 'r') as src, open(self.path_emulator_config, 'a') as dst:
+                dst.write(src.read())
+            self.logger.info(f"Content from '{override_confg_path}' successfully appended to '{self.path_emulator_config}'.")
+        except Exception as e:
+            self.logger.error(f"An error occurred while copying file content: {e}")
+
     def _add_skin(self) -> None:
         device_skin_path = os.path.join(
             self.path_emulator_skins, "{fn}".format(fn=self.file_name))
@@ -126,11 +157,13 @@ class Emulator(Device):
             creation_cmd = "avdmanager create avd -f -n {n} -b {it}/{si} " \
                            "-k 'system-images;android-{al};{it};{si}' " \
                            "-d {d} -p {pe}".format(n=self.name, it=self.img_type, si=self.sys_img,
-                                                   al=self.api_level, d=self.device.replace(" ", "\ "),
+                                                   al=self.api_level,
+                                                   d=self.device.lower().replace(" ", "_") if "pixel" in self.device.lower() else self.device.replace(" ", "\\ "),
                                                    pe=self.path_emulator)
             self.logger.info(f"Command to create emulator: '{creation_cmd}'")
             subprocess.check_call(creation_cmd, shell=True)
             self._add_skin()
+            self._use_override_config()
             self.logger.info(f"{self.device_type} is created!")
 
     def change_permission(self) -> None:
@@ -144,20 +177,45 @@ class Emulator(Device):
         else:
             raise RuntimeError("/dev/kvm cannot be found!")
 
+    def _add_adb_key(self) -> None:
+        # Play Store images enforce adb authorization; the emulator pre-authorizes this key at boot,
+        # so the language-dependent "Allow USB debugging?" dialog never appears
+        if ENV.EMULATOR_IMG_TYPE_PLAYSTORE not in self.img_type:
+            return
+        if not os.path.isfile(self.path_adb_key) or os.path.getsize(self.path_adb_key) == 0:
+            subprocess.check_call(["adb", "keygen", self.path_adb_key])
+            subprocess.check_call(["adb", "kill-server"])
+            self.logger.info(f"ADB key is generated in: '{self.path_adb_key}'")
+
+    @staticmethod
+    def _is_nvidia() -> bool:
+        # The NVIDIA Container Toolkit (--gpus all) exposes these device nodes in the container
+        return os.path.exists("/dev/nvidiactl")
+
     def deploy(self):
         self.logger.info(f"Deploying the {self.device_type}")
 
         basic_cmd = "emulator @{n}".format(n=self.name)
-        basic_args = "-gpu swiftshader_indirect -accel on -writable-system -verbose"
+        basic_args = f"-gpu {self.gpu} -accel on -writable-system -no-boot-anim -verbose"
+        env = dict(os.environ)
+        if self.gpu == ENV.EMULATOR_GPU_HOST:
+            basic_args += " -no-window"
+            if self._is_nvidia():
+                # Xvfb has no NVIDIA GLX: use the bundled ANGLE EGL with its Vulkan backend (NVIDIA)
+                # instead of GLX/ANGLE-GL, which both fall back to Mesa llvmpipe.
+                # Not for Mesa (AMD/Intel): with these variables the screen stays black.
+                env["ANDROID_EGL_ON_EGL"] = "1"
+                env["ANGLE_DEFAULT_PLATFORM"] = "vulkan"
         wipe_arg = "-wipe-data" if not self.is_initialized() else ""
 
         start_cmd = f"{basic_cmd} {basic_args} {wipe_arg} {self.additional_args}"
         self.logger.info(f"Command to run {self.device_type}: '{start_cmd}'")
-        subprocess.Popen(start_cmd.split())
+        subprocess.Popen(shlex.split(start_cmd), env=env)
 
     def start(self) -> None:
         super().start()
         self.change_permission()
+        self._add_adb_key()
         self.deploy()
 
     def check_adb_command(self, readiness_check_type: ReadinessCheck, bash_command: str,
@@ -219,7 +277,15 @@ class Emulator(Device):
 
         self.check_adb_command(self.ReadinessCheck.WELCOME_SCREEN,
                                focus_cmd, "launcheractivity", 60, self.interval_waiting)
+        self.disable_animations()
         self.logger.info(f"{self.device_type} is ready to use")
+
+    def disable_animations(self) -> None:
+        for setting in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+            disable_cmd = f"adb -s {self.adb_name} shell settings put global {setting} 0 " \
+                          f"&& settings get global {setting}"
+            self.check_adb_command(self.ReadinessCheck.ANIMATIONS_DISABLED,
+                                   disable_cmd, "0", 5, self.interval_waiting)
 
     def tear_down(self, *args) -> None:
         self.logger.warning("Sigterm is detected! Nothing to do!")

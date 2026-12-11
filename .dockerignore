@@ -1,5 +1,7 @@
 # Git
 .git/
+.github
+.gitignore
 
 # IDE
 **/*.idea
@@ -17,3 +19,10 @@ backup
 **/xunit.xml
 **/coverage
 tmp/
+
+docker
+documentations
+example
+images
+*.md
+*.sh
