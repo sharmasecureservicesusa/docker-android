@@ -1,10 +1,6 @@
 name: Release
 
-on:
-  push:
-    tags:
-      - 'v*.*-*'
-
+on: workflow_dispatch
 jobs:
   run_test:
     runs-on: ubuntu-26.04
